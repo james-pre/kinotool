@@ -197,6 +197,7 @@ cli.command('remux')
 	.option('-o, --output <path>', 'Where to write the MP4 when remuxing a single file')
 	.option('-f, --force', 'Replace MP4s that already exist')
 	.option('--copy-audio', 'Never re-encode audio, even if browsers cannot decode it')
+	.option('--all-audio', 'Keep every audio track instead of the best one')
 	.option('-b, --audio-bitrate <kbit/s>', 'Bitrate for re-encoded audio', value => parseInt(value, 10))
 	.action(async function main(files: string[], options) {
 		const inputs = Array.from(collectFiles(files, !!this.optsWithGlobals().recursive));
@@ -218,6 +219,7 @@ cli.command('remux')
 					`Remuxing ${basename(input)}`,
 					remux.run(input, output, {
 						audio: options.copyAudio ? 'copy' : 'auto',
+						audioTracks: options.allAudio ? 'all' : 'main',
 						audioBitrate: options.audioBitrate,
 						force: options.force,
 					})

@@ -2,7 +2,7 @@ import * as io from 'ioium/node';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, renameSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { isCommentary, isCoverArt, probeStreams } from './local.js';
+import { isCommentary, isCoverArt, probeStreams, type ProbeStream } from './local.js';
 
 /** Video codecs a browser can play from an MP4 without re-encoding */
 export const browserVideoCodecs = ['h264', 'hevc', 'av1', 'vp9', 'vp8'];
@@ -16,6 +16,11 @@ export interface Options {
 	 * `copy` never re-encodes, which is faster but can produce a file with unplayable audio.
 	 */
 	audio?: 'auto' | 'copy';
+	/**
+	 * `main` keeps only the track that suits a browser best.
+	 * `all` keeps every track with the file's default one first, for players that can switch between them.
+	 */
+	audioTracks?: 'main' | 'all';
 	/** Bitrate used when the audio has to be re-encoded, in kbit/s */
 	audioBitrate?: number;
 	/** Replace `output` if it already exists */
@@ -28,8 +33,14 @@ export interface Result {
 	video: number;
 	/** ffprobe index of the source audio stream, or null when the file has no audio */
 	audio: number | null;
-	/** Whether the audio had to be re-encoded rather than copied */
+	/** ffprobe indices of every source audio stream in the output, in order */
+	audioTracks: number[];
+	/** Whether any audio had to be re-encoded rather than copied */
 	transcodedAudio: boolean;
+}
+
+function canPlayAudio({ codec_name }: ProbeStream): boolean {
+	return !!codec_name && browserAudioCodecs.includes(codec_name);
 }
 
 export interface Plan extends Result {
@@ -41,7 +52,7 @@ export interface Plan extends Result {
 
 /** Work out how to remux a Matroska file into an MP4 that a browser can play, without running anything. */
 export function plan(input: string, output: string, options: Options = {}): Plan {
-	const { audio: audioMode = 'auto', audioBitrate = 192, force = false } = options;
+	const { audio: audioMode = 'auto', audioTracks = 'main', audioBitrate = 192, force = false } = options;
 
 	if (!force && existsSync(output)) throw new Error(`Refusing to overwrite ${output}`);
 
@@ -57,18 +68,22 @@ export function plan(input: string, output: string, options: Options = {}): Plan
 
 	const audioStreams = streams.filter(s => s.codec_type === 'audio');
 
-	// Prefer a browser-playable main track so nothing has to be re-encoded
+	// Prefer a browser-playable main track so nothing has to be re-encoded, unless every track is kept anyway
+	const isPreferred = audioTracks === 'main' ? canPlayAudio : (s: ProbeStream) => !!s.disposition?.default;
 	const audio =
-		audioStreams.find(s => s.codec_name && browserAudioCodecs.includes(s.codec_name) && !isCommentary(s)) ||
+		audioStreams.find(s => isPreferred(s) && !isCommentary(s)) ||
 		audioStreams.find(s => !isCommentary(s)) ||
 		audioStreams[0] ||
 		null;
 
-	const canCopyAudio = !audio || (!!audio.codec_name && browserAudioCodecs.includes(audio.codec_name));
-	const transcodedAudio = !canCopyAudio && audioMode === 'auto';
+	const kept = !audio ? [] : audioTracks === 'main' ? [audio] : [audio, ...audioStreams.filter(s => s !== audio)];
+	const unplayable = kept.filter(s => !canPlayAudio(s));
+	const transcodedAudio = !!unplayable.length && audioMode === 'auto';
 
-	if (!canCopyAudio && audioMode === 'copy') {
-		io.warn('remux: copying', audio.codec_name, 'audio, which most browsers cannot decode');
+	if (audioMode === 'copy') {
+		for (const { codec_name } of unplayable) {
+			io.warn('remux: copying', codec_name, 'audio, which most browsers cannot decode');
+		}
 	}
 
 	/** Write somewhere else first so a crash can't leave a half-written file where a player would find it */
@@ -76,15 +91,23 @@ export function plan(input: string, output: string, options: Options = {}): Plan
 
 	const args = ['-y', '-i', input, '-map', `0:${video.index}`];
 
-	if (audio) args.push('-map', `0:${audio.index}`);
+	for (const { index } of kept) args.push('-map', `0:${index}`);
 
 	args.push('-c:v', 'copy');
 
 	// Safari only plays HEVC tagged as hvc1, and ffmpeg defaults to hev1
 	if (video.codec_name === 'hevc') args.push('-tag:v', 'hvc1');
 
-	if (audio)
-		args.push(...(transcodedAudio ? ['-c:a', 'aac', '-b:a', `${audioBitrate}k`, '-ac', '2'] : ['-c:a', 'copy']));
+	for (const [i, stream] of kept.entries()) {
+		if (canPlayAudio(stream) || audioMode === 'copy') args.push(`-c:a:${i}`, 'copy');
+		else args.push(`-c:a:${i}`, 'aac', `-b:a:${i}`, `${audioBitrate}k`, `-ac:a:${i}`, '2');
+
+		// Players start with the default track
+		args.push(`-disposition:a:${i}`, i ? '0' : 'default');
+
+		// MP4 has no track titles, so players show this instead
+		if (stream.tags?.title) args.push(`-metadata:s:a:${i}`, `handler_name=${stream.tags.title}`);
+	}
 
 	args.push(
 		'-sn',
@@ -102,10 +125,18 @@ export function plan(input: string, output: string, options: Options = {}): Plan
 	);
 
 	io.debug(
-		`remux: video ${video.codec_name}, audio ${audio?.codec_name ?? 'none'}${transcodedAudio ? ' -> aac' : ''}`
+		`remux: video ${video.codec_name}, audio ${kept.map(s => s.codec_name).join(', ') || 'none'}${transcodedAudio ? ' -> aac' : ''}`
 	);
 
-	return { args, temp, output, video: video.index, audio: audio?.index ?? null, transcodedAudio };
+	return {
+		args,
+		temp,
+		output,
+		video: video.index,
+		audio: audio?.index ?? null,
+		audioTracks: kept.map(s => s.index),
+		transcodedAudio,
+	};
 }
 
 /** Remuxes in progress by absolute output path */
